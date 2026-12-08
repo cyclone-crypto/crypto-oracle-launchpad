@@ -31,8 +31,8 @@ export default function App() {
   const [chainId, setChainId] = useState<number>();
   const [configs, setConfigs] = useState<ALCConfigCatalogEntry[]>([]);
   const [configId, setConfigId] = useState('');
-  const [name, setName] = useState('Koko Test Token');
-  const [symbol, setSymbol] = useState('KOKO');
+  const [name, setName] = useState('Crypto Oracle Test Token');
+  const [symbol, setSymbol] = useState('ORACLE');
   const [metadataURI, setMetadataURI] = useState('');
   const [creatorMetadataURI, setCreatorMetadataURI] = useState('');
   const [curve, setCurve] = useState('');

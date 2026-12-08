@@ -2,6 +2,7 @@ import {
   ALCClient,
   giwaSepoliaAutoRouteDeployment,
   planERC20Approvals,
+  segmentedALCConfigRegistryV3Abi,
   type ALCConfigCatalogEntry,
 } from '@ammora-protocol/sdk';
 import {
@@ -72,19 +73,21 @@ export function configSafety(entry: ALCConfigCatalogEntry): string[] {
 export const catalogClient = new ALCClient(publicClient, zeroAddress, launch.configRegistry);
 
 export async function loadConfigs(): Promise<ALCConfigCatalogEntry[]> {
-  const out: ALCConfigCatalogEntry[] = [];
-  let from: bigint | undefined;
-  for (let page = 0; page < 10; page += 1) {
-    const result = await catalogClient.listConfigs({
-      fromConfigId: from,
-      limit: 50,
-      includeDisabled: false,
-    });
-    out.push(...result.items);
-    if (result.nextCursor === null || result.items.length === 0) break;
-    from = result.nextCursor;
-  }
-  return out;
+  // Load one config at a time: a single malformed registry entry must not
+  // prevent every valid config from being offered.
+  const nextConfigId = await publicClient.readContract({
+    address: launch.configRegistry,
+    abi: segmentedALCConfigRegistryV3Abi,
+    functionName: 'nextConfigId',
+  });
+  const ids = Array.from({ length: Number(nextConfigId - 1n) }, (_, i) => BigInt(i + 1));
+  const settled = await Promise.allSettled(
+    ids.map(async (configId) => ({ configId, ...(await catalogClient.getConfig(configId)) })),
+  );
+  return settled
+    .filter((r): r is PromiseFulfilledResult<ALCConfigCatalogEntry> => r.status === 'fulfilled')
+    .map((r) => r.value)
+    .filter((entry) => entry.enabled);
 }
 
 export type Injected = EIP1193Provider & {
