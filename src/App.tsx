@@ -1,25 +1,28 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   CHAIN_ID,
   EXPLORER,
+  TEMPLATE_CONFIG_ID,
   approvalTxs,
-  configSafety,
   connectWallet,
   curveClient,
   formatUnits,
   isAddress,
   launch,
-  loadConfigs,
+  loadTemplate,
+  parseLaunchReceipt,
   parseUnits,
-  planLaunch,
+  planAtomicLaunch,
   publicClient,
   sendAndWait,
+  sendAndWaitReceipt,
+  tokenDecimals,
   type Address,
-  type ALCConfigCatalogEntry,
+  type AmmoraV4ConfigSnapshot,
 } from './ammora';
 
 type CurveState = Awaited<ReturnType<ReturnType<typeof curveClient>['getState']>>;
-type Progress = Awaited<ReturnType<ReturnType<typeof curveClient>['getMigrationProgress']>>;
+type Progress = Awaited<ReturnType<ReturnType<typeof curveClient>['getMigrationProgressAtBlock']>>;
 type Quote = Awaited<ReturnType<ReturnType<typeof curveClient>['quoteExactInput']>>;
 
 const short = (a?: string) => (a ? `${a.slice(0, 6)}…${a.slice(-4)}` : '—');
@@ -29,13 +32,13 @@ const errText = (e: unknown) =>
 export default function App() {
   const [account, setAccount] = useState<Address>();
   const [chainId, setChainId] = useState<number>();
-  const [configs, setConfigs] = useState<ALCConfigCatalogEntry[]>([]);
-  const [configId, setConfigId] = useState('');
+  const [template, setTemplate] = useState<AmmoraV4ConfigSnapshot>();
   const [name, setName] = useState('Crypto Oracle Test Token');
   const [symbol, setSymbol] = useState('ORACLE');
   const [metadataURI, setMetadataURI] = useState('');
   const [creatorMetadataURI, setCreatorMetadataURI] = useState('');
   const [curve, setCurve] = useState('');
+  const [baseDecimals, setBaseDecimals] = useState(9);
   const [state, setState] = useState<CurveState>();
   const [progress, setProgress] = useState<Progress>();
   const [direction, setDirection] = useState<'buy' | 'sell'>('buy');
@@ -43,40 +46,32 @@ export default function App() {
   const [slippage, setSlippage] = useState('100');
   const [quote, setQuote] = useState<Quote>();
   const [busy, setBusy] = useState('');
-  const [status, setStatus] = useState('Loading Ammora configs from GIWA Sepolia…');
+  const [status, setStatus] = useState('Loading Ammora V4 template config from GIWA Sepolia…');
   const [hashes, setHashes] = useState<string[]>([]);
 
-  const selected = useMemo(
-    () => configs.find((c) => c.configId.toString() === configId),
-    [configs, configId],
-  );
-  const safeConfigs = useMemo(
-    () => configs.filter((c) => configSafety(c).length === 0),
-    [configs],
-  );
-
-  const refreshConfigs = useCallback(async () => {
-    setBusy('configs');
+  const refreshTemplate = useCallback(async () => {
+    setBusy('template');
     try {
-      const items = await loadConfigs();
-      setConfigs(items);
-      const firstSafe = items.find((c) => configSafety(c).length === 0);
-      if (firstSafe) setConfigId(firstSafe.configId.toString());
+      const snapshot = await loadTemplate();
+      setTemplate(snapshot);
       setStatus(
-        `${items.length} enabled configs loaded · ${items.filter((c) => !configSafety(c).length).length} pass graduation-safety checks.`,
+        `V4 template Config #${snapshot.configId.toString()} verified · ` +
+          `graduation ${formatUnits(snapshot.config.migrationQuoteThreshold, 18)} WETH · ` +
+          `pool-creation fee ${formatUnits(snapshot.config.poolCreationFee, 18)} ETH.`,
       );
     } catch (e) {
-      setStatus(`Config load failed: ${errText(e)}`);
+      setTemplate(undefined);
+      setStatus(`Template load failed: ${errText(e)}`);
     } finally {
       setBusy('');
     }
   }, []);
 
   useEffect(() => {
-    void refreshConfigs();
-    const saved = localStorage.getItem('koko-launchpad-curve');
+    void refreshTemplate();
+    const saved = localStorage.getItem('crypto-oracle-launchpad-curve');
     if (saved) setCurve(saved);
-  }, [refreshConfigs]);
+  }, [refreshTemplate]);
 
   async function onConnect() {
     setBusy('wallet');
@@ -106,21 +101,27 @@ export default function App() {
     setBusy('launch');
     try {
       const from = requireWallet();
-      if (!selected) throw new Error('No safe config selected.');
       if (!name.trim() || !symbol.trim()) throw new Error('Token name and symbol are required.');
-      const tx = await planLaunch({
-        entry: selected,
+      const plan = await planAtomicLaunch({
+        account: from,
         name: name.trim(),
         symbol: symbol.trim().toUpperCase(),
         metadataURI: metadataURI.trim(),
         creatorMetadataURI: creatorMetadataURI.trim(),
       });
+      setTemplate(plan.template);
       setStatus(
-        `Review in wallet: launch to ${short(tx.to)}, value ${formatUnits(tx.value ?? 0n, 18)} ETH pool-creation fee.`,
+        `Review in wallet: create your Config + token in one tx to ${short(plan.tx.to)}, ` +
+          `value ${formatUnits(plan.tx.value ?? 0n, 18)} ETH. Fee/LP/leftover recipient: ${short(from)}.`,
       );
-      const hash = await sendAndWait(from, tx);
+      const { hash, receipt } = await sendAndWaitReceipt(from, plan.tx);
       setHashes((h) => [hash, ...h]);
-      setStatus(`Launch confirmed: ${hash}. Open it in the explorer to copy the curve address.`);
+      const created = parseLaunchReceipt(receipt);
+      setCurve(created.curve);
+      localStorage.setItem('crypto-oracle-launchpad-curve', created.curve);
+      setStatus(
+        `Launch confirmed: Config #${created.configId.toString()} · token ${created.token} · curve ${created.curve}`,
+      );
     } catch (e) {
       setStatus(`Launch failed: ${errText(e)}`);
     } finally {
@@ -133,11 +134,12 @@ export default function App() {
     const client = curveClient(curve);
     const [nextState, nextProgress] = await Promise.all([
       client.getState(),
-      client.getMigrationProgress(),
+      client.getMigrationProgressAtBlock(await publicClient.getBlockNumber()),
     ]);
     setState(nextState);
     setProgress(nextProgress);
-    localStorage.setItem('koko-launchpad-curve', curve);
+    setBaseDecimals(await tokenDecimals(nextState.baseToken));
+    localStorage.setItem('crypto-oracle-launchpad-curve', curve);
     return { client, nextState, nextProgress };
   }
 
@@ -157,7 +159,7 @@ export default function App() {
     setBusy('quote');
     try {
       const { client, nextState } = await loadCurve();
-      const decimals = direction === 'buy' ? 18 : (selected?.config.tokenDecimals ?? 18);
+      const decimals = direction === 'buy' ? 18 : baseDecimals;
       const raw = parseUnits(amount || '0', decimals);
       if (raw <= 0n) throw new Error('Amount must be above zero.');
       const nextQuote = await client.quoteExactInput(raw, direction === 'sell');
@@ -180,7 +182,7 @@ export default function App() {
       const from = requireWallet();
       const { client, nextState } = await loadCurve();
       if (nextState.status !== 1) throw new Error(`Curve is not Active (status ${nextState.status}).`);
-      const decimals = direction === 'buy' ? 18 : (selected?.config.tokenDecimals ?? 18);
+      const decimals = direction === 'buy' ? 18 : baseDecimals;
       const raw = parseUnits(amount || '0', decimals);
       const plan = await client.planSwapExactInput({
         includedAmountIn: raw,
@@ -217,17 +219,24 @@ export default function App() {
       const from = requireWallet();
       if (!isAddress(curve)) throw new Error('Enter a valid ALC curve address.');
       const client = curveClient(curve);
-      const preflight = await client.getMigrationPreflight();
-      setProgress(preflight.progress);
-      if (preflight.progress.migrated) {
-        setStatus(`Already graduated. Canonical pool: ${preflight.progress.canonicalPool}`);
+      const [nextState, nextProgress] = await Promise.all([
+        client.getState(),
+        client.getMigrationProgressAtBlock(await publicClient.getBlockNumber()),
+      ]);
+      setState(nextState);
+      setProgress(nextProgress);
+      if (nextState.status === 3 || nextProgress.migrated) {
+        setStatus(`Already graduated. Canonical pool: ${nextState.canonicalPool}`);
         return;
       }
-      if (!preflight.ready) {
-        throw new Error(`Not ready to graduate: ${preflight.issues.join('; ') || 'threshold not reached'}`);
+      if (nextState.status !== 2 || !nextProgress.ready) {
+        throw new Error(
+          `Not ready to graduate: status ${nextState.status}, progress ${(nextProgress.progressBps / 100).toFixed(2)}%.`,
+        );
       }
-      setStatus(`Review migration in wallet: ${short(preflight.transaction.to)}.`);
-      const hash = await sendAndWait(from, preflight.transaction);
+      const plan = await client.planMigrate();
+      setStatus(`Review migration in wallet: ${short(plan.transaction.to)}.`);
+      const hash = await sendAndWait(from, plan.transaction);
       setHashes((h) => [hash, ...h]);
       await loadCurve();
       setStatus(`Graduation confirmed: ${hash}`);
@@ -267,41 +276,34 @@ export default function App() {
         <strong>Status</strong>
         <span>{status}</span>
         <button onClick={checkBlock}>Check RPC</button>
-        <button onClick={refreshConfigs} disabled={busy === 'configs'}>Reload configs</button>
+        <button onClick={refreshTemplate} disabled={busy === 'template'}>Reload template</button>
       </section>
 
       <div className="grid">
         <section className="card">
           <h2>1 · Launch token</h2>
-          <label>
-            Ammora config (graduation-safe only)
-            <select value={configId} onChange={(e) => setConfigId(e.target.value)}>
-              <option value="">Select config…</option>
-              {safeConfigs.map((c) => (
-                <option key={c.configId.toString()} value={c.configId.toString()}>
-                  Config #{c.configId.toString()} · fee {c.config.cliffFeeBps} bps · decimals {c.config.tokenDecimals}
-                </option>
-              ))}
-            </select>
-          </label>
-          {selected && (
+          {template ? (
             <dl>
-              <div><dt>Pool-creation fee</dt><dd>{formatUnits(selected.config.poolCreationFee, 18)} ETH</dd></div>
-              <div><dt>Curve fee</dt><dd>{selected.config.cliffFeeBps} bps</dd></div>
-              <div><dt>Creator / partner share</dt><dd>{selected.config.creatorFeeShareBps} / {selected.config.partnerFeeShareBps} bps</dd></div>
-              <div><dt>Graduation target</dt><dd>{formatUnits(selected.config.migrationQuoteThreshold, 18)} WETH</dd></div>
-              <div><dt>Partner recipient</dt><dd>{short(selected.config.partnerRecipient)}</dd></div>
-              <div><dt>Config hash</dt><dd>{short(selected.configHash)}</dd></div>
+              <div><dt>Template</dt><dd>Config #{TEMPLATE_CONFIG_ID.toString()} · {short(template.configHash)}</dd></div>
+              <div><dt>Your Config</dt><dd>Created for your wallet in the launch tx</dd></div>
+              <div><dt>Supply</dt><dd>{formatUnits(template.config.totalSupply, template.config.tokenDecimals)} tokens · {template.config.tokenDecimals} decimals</dd></div>
+              <div><dt>Pool-creation fee</dt><dd>{formatUnits(template.config.poolCreationFee, 18)} ETH</dd></div>
+              <div><dt>Curve fee</dt><dd>{template.config.cliffFeeBps} bps</dd></div>
+              <div><dt>Creator share</dt><dd>{template.config.creatorShareOfNonProtocolBps} bps of non-protocol fees</dd></div>
+              <div><dt>Graduation target</dt><dd>{formatUnits(template.config.migrationQuoteThreshold, 18)} WETH</dd></div>
+              <div><dt>Fee / LP / leftover recipient</dt><dd>{account ? short(account) : 'your connected wallet'}</dd></div>
             </dl>
+          ) : (
+            <p className="hint">Template config not loaded yet. Tap Reload template.</p>
           )}
           <label>Token name<input value={name} onChange={(e) => setName(e.target.value)} /></label>
           <label>Symbol<input value={symbol} onChange={(e) => setSymbol(e.target.value)} /></label>
           <label>Metadata URI (optional)<input value={metadataURI} onChange={(e) => setMetadataURI(e.target.value)} placeholder="ipfs://… or https://…" /></label>
           <label>Creator metadata URI (optional)<input value={creatorMetadataURI} onChange={(e) => setCreatorMetadataURI(e.target.value)} /></label>
-          <button className="primary wide" onClick={onLaunch} disabled={!selected || busy === 'launch'}>
-            {busy === 'launch' ? 'Launching…' : 'Launch with Ammora SDK'}
+          <button className="primary wide" onClick={onLaunch} disabled={!account || !template || busy === 'launch'}>
+            {busy === 'launch' ? 'Launching…' : 'Create Config + Launch with Ammora SDK'}
           </button>
-          <p className="hint">Factory {short(launch.factory)} · Registry {short(launch.configRegistry)}. Quarantined Config 6 is blocked.</p>
+          <p className="hint">Factory {short(launch.factory)} · Registry {short(launch.configRegistry)}. One wallet transaction registers your own V4 Config (template economics, your wallet as fee/LP/leftover recipient) and creates the token + curve. Simulated before signing.</p>
         </section>
 
         <section className="card">

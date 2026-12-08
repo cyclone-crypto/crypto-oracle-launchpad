@@ -1,15 +1,21 @@
 import {
-  ALCClient,
+  AmmoraV4LaunchCurveClient,
+  assertAmmoraV4Config,
+  buildRegisterConfigAndCreateAmmoraV4Launch,
+  getAmmoraV4ConfigAtBlock,
   giwaSepoliaAutoRouteDeployment,
+  parseAmmoraV4ConfigCreatedReceipt,
+  parseAmmoraV4LaunchCreatedReceipt,
   planERC20Approvals,
-  segmentedALCConfigRegistryV3Abi,
-  type ALCConfigCatalogEntry,
+  type AmmoraV4Config,
+  type AmmoraV4ConfigSnapshot,
 } from '@ammora-protocol/sdk';
 import {
   createPublicClient,
   createWalletClient,
   custom,
   defineChain,
+  erc20Abi,
   fallback,
   formatUnits,
   http,
@@ -19,6 +25,7 @@ import {
   type Address,
   type EIP1193Provider,
   type Hex,
+  type TransactionReceipt,
 } from 'viem';
 
 export const CHAIN_ID = 91342;
@@ -50,44 +57,87 @@ export const publicClient = createPublicClient({
   transport: fallback(rpcUrls.map((url) => http(url, { timeout: 20_000, retryCount: 1 }))),
 });
 
-// Config 6 in this registry is quarantined by Ammora docs: its policy can
-// sell all base inventory and fail migration. Never offer it for a launch.
+// V4 flow (SDK 0.3.9 / Ammora launchpad guide): the deployed registry is
+// protocol V4, so configs must be read with getAmmoraV4ConfigAtBlock — the
+// legacy ALCClient (segmented V3 ABI) cannot decode them. The launchpad
+// creates its OWN reusable Config derived from a qualified on-chain template
+// (recipient-only change, economics inherited unchanged), then issues the
+// token. Config registration + token/ALC creation happen atomically in one
+// wallet transaction via buildRegisterConfigAndCreateAmmoraV4Launch.
+//
+// Template #10 is the concentrated-graduation test config named in the
+// Ammora docs: enabled, WETH quote, migrationBaseThreshold = 0. Its hash is
+// pinned below and checked fail-closed before every launch. Config #6 is
+// quarantined by Ammora (can sell all base inventory and fail migration)
+// and must never be used, even if re-enabled.
+export const TEMPLATE_CONFIG_ID = 10n;
+export const TEMPLATE_CONFIG_HASH =
+  '0xec0f91c5bf2943454abdc139170e5ea204a38fc1e102541a6a27224ec881a293';
 export const QUARANTINED_CONFIG_ID = 6n;
 export const QUARANTINED_CONFIG_HASH =
   '0x6048908774397e0691bb0e19f72dabb790eb0d892d6081d3622b39e7f738e667';
 
-export function configSafety(entry: ALCConfigCatalogEntry): string[] {
+export function templateSafety(snapshot: AmmoraV4ConfigSnapshot): string[] {
   const issues: string[] = [];
-  if (!entry.enabled) issues.push('disabled');
-  if (entry.configId === QUARANTINED_CONFIG_ID) issues.push('quarantined Config 6');
-  if (entry.configHash.toLowerCase() === QUARANTINED_CONFIG_HASH) issues.push('quarantined hash');
-  if (entry.config.migrationBaseThreshold !== 0n) issues.push('migrationBaseThreshold must be 0');
-  if (entry.config.quoteToken.toLowerCase() !== wrappedNative.toLowerCase()) {
+  if (snapshot.configId === QUARANTINED_CONFIG_ID) issues.push('quarantined Config 6');
+  if (snapshot.configHash.toLowerCase() === QUARANTINED_CONFIG_HASH) {
+    issues.push('quarantined hash');
+  }
+  if (snapshot.configId !== TEMPLATE_CONFIG_ID) issues.push('not the pinned template config');
+  if (snapshot.configHash.toLowerCase() !== TEMPLATE_CONFIG_HASH) {
+    issues.push('template hash changed');
+  }
+  if (!snapshot.enabled) issues.push('template disabled');
+  if (snapshot.config.migrationBaseThreshold !== 0n) {
+    issues.push('migrationBaseThreshold must be 0');
+  }
+  if (snapshot.config.quoteToken.toLowerCase() !== wrappedNative.toLowerCase()) {
     issues.push('quote token is not GIWA WETH');
   }
-  if (entry.config.migrationQuoteThreshold <= 0n) issues.push('no quote migration threshold');
-  if (entry.config.totalSupply <= 0n) issues.push('empty supply');
+  if (snapshot.config.migrationQuoteThreshold <= 0n) issues.push('no quote migration threshold');
+  if (snapshot.config.totalSupply <= 0n) issues.push('empty supply');
+  if (snapshot.config.tokenDecimals < 6 || snapshot.config.tokenDecimals > 9) {
+    issues.push('token decimals outside 6-9');
+  }
+  if (snapshot.config.migrationMode !== 0) issues.push('template is not concentrated graduation');
+  if (snapshot.segments.length === 0) issues.push('template has no curve segments');
   return issues;
 }
 
-export const catalogClient = new ALCClient(publicClient, zeroAddress, launch.configRegistry);
-
-export async function loadConfigs(): Promise<ALCConfigCatalogEntry[]> {
-  // Load one config at a time: a single malformed registry entry must not
-  // prevent every valid config from being offered.
-  const nextConfigId = await publicClient.readContract({
-    address: launch.configRegistry,
-    abi: segmentedALCConfigRegistryV3Abi,
-    functionName: 'nextConfigId',
-  });
-  const ids = Array.from({ length: Number(nextConfigId - 1n) }, (_, i) => BigInt(i + 1));
-  const settled = await Promise.allSettled(
-    ids.map(async (configId) => ({ configId, ...(await catalogClient.getConfig(configId)) })),
+export async function loadTemplate(): Promise<AmmoraV4ConfigSnapshot> {
+  const blockNumber = await publicClient.getBlockNumber();
+  const snapshot = await getAmmoraV4ConfigAtBlock(
+    publicClient,
+    launch.configRegistry,
+    TEMPLATE_CONFIG_ID,
+    blockNumber,
   );
-  return settled
-    .filter((r): r is PromiseFulfilledResult<ALCConfigCatalogEntry> => r.status === 'fulfilled')
-    .map((r) => r.value)
-    .filter((entry) => entry.enabled);
+  const issues = templateSafety(snapshot);
+  if (issues.length) throw new Error(`Unsafe template config: ${issues.join(', ')}`);
+  return snapshot;
+}
+
+/**
+ * Derive the launchpad's own Config from the template: economics, curve
+ * segments, fees and graduation are inherited unchanged; only the fee/LP/
+ * leftover recipients become the connected wallet (the Config owner and
+ * token Creator are that same wallet in this flow).
+ */
+export function deriveOwnConfig(
+  template: AmmoraV4ConfigSnapshot,
+  owner: Address,
+): AmmoraV4Config {
+  const config: AmmoraV4Config = {
+    ...template.config,
+    partnerRecipient: owner,
+    leftoverReceiver: owner,
+    liquidityDistribution: {
+      ...template.config.liquidityDistribution,
+      partner: owner,
+    },
+  };
+  assertAmmoraV4Config(config, template.segments);
+  return config;
 }
 
 export type Injected = EIP1193Provider & {
@@ -137,7 +187,10 @@ export function walletClient(account: Address) {
 
 export type Tx = { to: Address; data: Hex; value?: bigint };
 
-export async function sendAndWait(account: Address, tx: Tx): Promise<Hex> {
+export async function sendAndWaitReceipt(
+  account: Address,
+  tx: Tx,
+): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
   const provider = injectedProvider();
   if (!provider) throw new Error('No EVM wallet found.');
   await ensureGiwa(provider);
@@ -152,32 +205,61 @@ export async function sendAndWait(account: Address, tx: Tx): Promise<Hex> {
   });
   const receipt = await publicClient.waitForTransactionReceipt({ hash, timeout: 120_000 });
   if (receipt.status !== 'success') throw new Error(`Transaction reverted: ${hash}`);
-  return hash;
+  return { hash, receipt };
 }
 
-export async function planLaunch(args: {
-  entry: ALCConfigCatalogEntry;
+export async function sendAndWait(account: Address, tx: Tx): Promise<Hex> {
+  return (await sendAndWaitReceipt(account, tx)).hash;
+}
+
+/**
+ * Plan the atomic V4 launch: register the launchpad's own Config (derived
+ * from the pinned template, recipients = connected wallet) and create the
+ * token + ALC curve in one transaction. The template is re-read and
+ * re-checked at a fresh block on every plan; sendAndWaitReceipt simulates
+ * the exact calldata again before MetaMask opens.
+ */
+export async function planAtomicLaunch(args: {
+  account: Address;
   name: string;
   symbol: string;
   metadataURI: string;
   creatorMetadataURI: string;
-}) {
-  const issues = configSafety(args.entry);
-  if (issues.length) throw new Error(`Unsafe config: ${issues.join(', ')}`);
-  return catalogClient.planLaunchWithTokenConfigFromConfig({
-    factory: launch.factory,
+}): Promise<{ tx: Tx; template: AmmoraV4ConfigSnapshot; config: AmmoraV4Config }> {
+  const template = await loadTemplate();
+  const config = deriveOwnConfig(template, args.account);
+  const built = buildRegisterConfigAndCreateAmmoraV4Launch(config, template.segments, {
     name: args.name,
     symbol: args.symbol,
     metadataURI: args.metadataURI,
     creatorMetadataURI: args.creatorMetadataURI,
-    configId: args.entry.configId,
-    tokenDecimals: args.entry.config.tokenDecimals,
-    poolCreationFee: args.entry.config.poolCreationFee,
+    tokenDecimals: config.tokenDecimals,
+    callback: zeroAddress,
+    callbackData: '0x',
   });
+  return {
+    tx: { to: launch.factory, data: built.data, value: built.value },
+    template,
+    config,
+  };
+}
+
+/** Receipt-derived identities are canonical; never trust a prediction. */
+export function parseLaunchReceipt(receipt: TransactionReceipt) {
+  const created = parseAmmoraV4LaunchCreatedReceipt(receipt, launch.factory);
+  const registered = parseAmmoraV4ConfigCreatedReceipt(receipt, launch.configRegistry);
+  return { ...created, configHash: registered.configHash };
 }
 
 export function curveClient(curve: Address) {
-  return new ALCClient(publicClient, curve, launch.configRegistry);
+  return new AmmoraV4LaunchCurveClient(publicClient, curve, {
+    launchFactory: launch.factory,
+    feePolicy: launch.feePolicy,
+  });
+}
+
+export async function tokenDecimals(token: Address): Promise<number> {
+  return publicClient.readContract({ address: token, abi: erc20Abi, functionName: 'decimals' });
 }
 
 export async function approvalTxs(
@@ -189,4 +271,4 @@ export async function approvalTxs(
 }
 
 export { formatUnits, parseUnits, isAddress };
-export type { Address, ALCConfigCatalogEntry };
+export type { Address, AmmoraV4Config, AmmoraV4ConfigSnapshot };

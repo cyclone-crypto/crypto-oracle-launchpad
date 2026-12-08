@@ -9,12 +9,14 @@ signed by the visitor's own EVM wallet.
 ## Defaults
 
 - Launchpad name: **Crypto Oracle Launchpad**
-- Default token form: `Koko Test Token` / `KOKO` (editable)
-- Fee: taken from the selected on-chain Ammora config and shown before signing
-  (pool-creation fee in ETH, curve fee in bps, creator/partner shares).
-  The app does not add its own fee.
-- Config choice: first enabled config that passes the graduation-safety
-  checks below; the user can pick another safe config.
+- Default token form: `Crypto Oracle Test Token` / `ORACLE` (editable)
+- Config: the app creates the visitor's OWN V4 Config, derived from the
+  pinned on-chain template Config #10 (concentrated graduation, WETH quote,
+  `migrationBaseThreshold = 0`, hash pinned and checked fail-closed).
+  Economics are inherited unchanged (2,000,000 supply, 9 decimals, 125 bps
+  curve fee, 0.0005 WETH graduation target, 0 ETH pool-creation fee);
+  fee/LP/leftover recipients become the connected wallet. The app adds no
+  fee of its own. Quarantined Config #6 is never used.
 
 ## Proof of SDK usage
 
@@ -23,17 +25,23 @@ signed by the visitor's own EVM wallet.
   (chain 91342, launch protocolVersion 4, factory
   `0x35353a2Dab7426EcCAe6f5FB267702a542ab68fA`, config registry
   `0x6d043014972b87406C4757a5f2d655A24e0b0aF9`).
-- `ALCClient.listConfigs` loads live configs from the registry.
-- `ALCClient.planLaunchWithTokenConfigFromConfig` plans the launch tx.
-- `ALCClient.getState`, `quoteExactInput`, `planSwapExactInput` drive
-  curve state, quotes, and swaps; `planERC20Approvals` plans exact-amount
-  approvals.
-- `ALCClient.getMigrationProgress` + `getMigrationPreflight` drive the
-  graduation flow; migration is sent only when preflight says ready.
-- Safety gates in `src/ammora.ts`: chain forced/checked to 91342, quarantined
-  Config 6 and its hash blocked, `migrationBaseThreshold` must be 0, quote
-  token must be GIWA WETH, every tx simulated with `eth_call` before the
-  wallet opens, partial fills disabled, slippage + 10-minute deadline set.
+- `getAmmoraV4ConfigAtBlock` reads the V4 template config (the legacy
+  `ALCClient` V3 ABI cannot decode the V4 registry — that was the
+  "0 configs loaded" bug).
+- `assertAmmoraV4Config` + `buildRegisterConfigAndCreateAmmoraV4Launch`
+  register the visitor's own Config and create token + ALC curve atomically
+  in one wallet transaction; `parseAmmoraV4LaunchCreatedReceipt` /
+  `parseAmmoraV4ConfigCreatedReceipt` read the canonical Config ID, token
+  and curve from the receipt.
+- `AmmoraV4LaunchCurveClient` (`getState`, `quoteExactInput`,
+  `planSwapExactInput`, `getMigrationProgressAtBlock`, `planMigrate`)
+  drives curve state, quotes, swaps and graduation; `planERC20Approvals`
+  plans exact-amount approvals.
+- Safety gates in `src/ammora.ts`: chain forced/checked to 91342, template
+  ID/hash pinned, quarantined Config 6 and its hash blocked,
+  `migrationBaseThreshold` must be 0, quote token must be GIWA WETH, every
+  tx simulated with `eth_call` before the wallet opens, partial fills
+  disabled, slippage + 10-minute deadline set.
 
 ## Run locally
 
@@ -72,14 +80,13 @@ wallet provider is available.
    MetaMask browser.
 2. Tap **Connect wallet**; approve adding/switching to **GIWA Sepolia
    (91342)**. Confirm the header shows your address and chain 91342.
-3. Wait for configs to load. Check the selected config's pool-creation fee
-   and curve fee. You need GIWA Sepolia ETH for gas + pool-creation fee
-   (faucet: https://faucet.giwa.io).
-4. Edit token name/symbol if wanted, tap **Launch with Ammora SDK**, review
-   target/value in MetaMask, confirm. Wait for the confirmed hash.
-5. Open the launch tx in the explorer, copy the ALC curve address from the
-   creation logs/contract creation, paste it into **ALC curve address**,
-   tap **Load curve**. Status should be Active.
+3. Wait for the V4 template config to verify. You need GIWA Sepolia ETH for
+   gas (pool-creation fee is 0; faucet: https://faucet.giwa.io).
+4. Edit token name/symbol if wanted, tap **Create Config + Launch with
+   Ammora SDK**, review target/value in MetaMask, confirm. One transaction
+   registers your own Config and creates the token + curve.
+5. The app fills the curve address from the receipt. Tap **Load curve**;
+   status should be Active.
 6. Buy test: you need WETH on GIWA Sepolia plus ETH for gas. Enter a small
    WETH amount, **Get quote**, then **Swap**; approve the exact WETH amount,
    then confirm the swap. Sell works the same way with token approval.
@@ -91,11 +98,11 @@ wallet provider is available.
 
 ## Known limits
 
-- Uses existing on-chain configs; it does not register a brand-new config
-  with custom recipients. Partner/creator fee shares therefore follow the
-  selected config.
-- Curve address must be pasted after launch (also saved in localStorage).
+- Each launch registers a fresh Config derived from template #10 economics;
+  custom supply/threshold/fee editing is not exposed in the UI.
+- Curve address is filled from the launch receipt (also saved in
+  localStorage); paste manually for curves created elsewhere.
 - Post-graduation pool trading UI is not included; graduation creates the
   canonical pool and the app displays its address.
-- Live config loading depends on GIWA Sepolia RPC availability from the
+- Live template loading depends on GIWA Sepolia RPC availability from the
   visitor's network; set `VITE_GIWA_RPC_URL` if the public RPC is blocked.

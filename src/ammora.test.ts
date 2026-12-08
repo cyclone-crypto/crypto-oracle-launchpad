@@ -1,25 +1,114 @@
 import { describe, expect, it } from 'vitest';
-import { CHAIN_ID, configSafety, launch, wrappedNative } from './ammora';
-import type { ALCConfigCatalogEntry } from './ammora';
+import {
+  CHAIN_ID,
+  TEMPLATE_CONFIG_HASH,
+  TEMPLATE_CONFIG_ID,
+  deriveOwnConfig,
+  launch,
+  templateSafety,
+  wrappedNative,
+  type AmmoraV4ConfigSnapshot,
+} from './ammora';
 
-function entry(overrides: Partial<ALCConfigCatalogEntry> = {}): ALCConfigCatalogEntry {
+// Fixture mirrors the live V4 template Config #10 read from GIWA Sepolia
+// (registry 0x6d043014972b87406C4757a5f2d655A24e0b0aF9) on 8 Dec 2026.
+function snapshot(
+  overrides: Partial<AmmoraV4ConfigSnapshot> = {},
+): AmmoraV4ConfigSnapshot {
   return {
-    configId: 10n,
+    configId: TEMPLATE_CONFIG_ID,
+    configHash: TEMPLATE_CONFIG_HASH as `0x${string}`,
     enabled: true,
-    configHash: '0x1111111111111111111111111111111111111111111111111111111111111111',
-    identity: null,
-    curve: [],
+    feePolicy: launch.feePolicy,
+    feePolicyVersion: '0x0000000000000000000000000000000000000000000000000000000000000000',
+    asOfBlock: 43386408n,
+    identity: {
+      owner: '0x13cD27a6E337097dB858C9C4FA472FbAd2F2c637',
+      feeClaimer: '0x13cD27a6E337097dB858C9C4FA472FbAd2F2c637',
+      createdAtBlock: 0n,
+    },
+    segments: [
+      {
+        lowerSqrtPrice: 18446744073709551616n,
+        upperSqrtPrice: 36893488147419103232n,
+        liquidity: 18446744073709551616000000000000000n,
+      },
+    ],
     config: {
       quoteToken: wrappedNative,
-      partnerRecipient: '0x1111111111111111111111111111111111111111',
+      partnerRecipient: '0x13cD27a6E337097dB858C9C4FA472FbAd2F2c637',
       poolCreationFee: 0n,
-      totalSupply: 1_000_000n,
-      tokenDecimals: 18,
-      migrationQuoteThreshold: 1_000_000_000_000_000n,
+      totalSupply: 2000000000000000n,
+      tokenDecimals: 9,
+      startSqrtPrice: 18446744073709551616n,
+      cliffFeeBps: 125,
+      creatorShareOfNonProtocolBps: 8000,
+      feeNumberOfPeriods: 0,
+      feePeriodFrequency: 0,
+      feeReductionFactorBps: 0,
+      feeSchedulerMode: 0,
+      rateLimiterEnabled: false,
+      rateLimiterFeeIncrementBps: 0,
+      rateLimiterDuration: 0,
+      rateLimiterReferenceAmount: 0n,
+      dynamicFeeEnabled: false,
+      maxVolatilityAccumulator: 0,
+      variableFeeControl: 0,
+      dynamicFeeBinStepBps: 0,
+      dynamicFeeFilterPeriod: 0,
+      dynamicFeeDecayPeriod: 0,
+      dynamicFeeReductionFactorBps: 0,
+      dynamicFeeBinStepQ64: 0n,
+      collectFeeMode: 0,
+      enableFirstSwapWithMinFee: false,
+      migrationQuoteThreshold: 500000000000000n,
       migrationBaseThreshold: 0n,
+      leftoverReceiver: '0x0000000000000000000000000000000000000000',
+      migrationQuoteFeeBps: 0,
+      creatorMigrationFeeShareBps: 0,
+      postMigrationFeeBps: 100,
+      postMigrationCompoundingFeeBps: 0,
+      postMigrationCollectFeeMode: 0,
+      migrationMode: 0,
+      postMigrationSqrtMinPrice: 18446744073709551616n,
+      postMigrationSqrtMaxPrice: 73786976294838206464n,
+      postMigrationLiquidity: 3689348814741910323200000000000000n,
+      liquidityDistribution: {
+        partner: '0x0000000000000000000000000000000000000000',
+        partnerUnlockedBps: 0,
+        partnerPermanentLockedBps: 0,
+        creatorPermanentLockedBps: 1000,
+        partnerVesting: {
+          allocationBps: 0,
+          bpsPerPeriod: 0,
+          numberOfPeriods: 0,
+          periodFrequency: 0,
+          cliffDuration: 0,
+        },
+        creatorVesting: {
+          allocationBps: 0,
+          bpsPerPeriod: 0,
+          numberOfPeriods: 0,
+          periodFrequency: 0,
+          cliffDuration: 0,
+        },
+      },
+      lockedBaseVesting: {
+        cliffUnlockAmount: 0n,
+        amountPerPeriod: 0n,
+        numberOfPeriods: 0,
+        frequency: 0n,
+        cliffDuration: 0n,
+      },
+      postMigrationFeeNumberOfPeriods: 0,
+      postMigrationFeePeriodFrequency: 0,
+      postMigrationFeeReductionFactorBps: 0,
+      postMigrationFeeSchedulerMode: 0,
+      activationDelay: 0,
+      activationType: 0,
     },
     ...overrides,
-  } as ALCConfigCatalogEntry;
+  } as AmmoraV4ConfigSnapshot;
 }
 
 describe('Ammora deployment', () => {
@@ -27,19 +116,40 @@ describe('Ammora deployment', () => {
     expect(CHAIN_ID).toBe(91342);
     expect(launch.protocolVersion).toBe(4);
     expect(launch.factory).toBe('0x35353a2Dab7426EcCAe6f5FB267702a542ab68fA');
+    expect(launch.configRegistry).toBe('0x6d043014972b87406C4757a5f2d655A24e0b0aF9');
   });
 
-  it('accepts a graduation-safe WETH config', () => {
-    expect(configSafety(entry())).toEqual([]);
+  it('accepts the pinned V4 template config', () => {
+    expect(templateSafety(snapshot())).toEqual([]);
   });
 
   it('blocks quarantined Config 6', () => {
-    expect(configSafety(entry({ configId: 6n }))).toContain('quarantined Config 6');
+    expect(templateSafety(snapshot({ configId: 6n }))).toContain('quarantined Config 6');
+  });
+
+  it('blocks a changed template hash', () => {
+    const bad = snapshot({
+      configHash: '0x1111111111111111111111111111111111111111111111111111111111111111',
+    });
+    expect(templateSafety(bad)).toContain('template hash changed');
   });
 
   it('blocks nonzero base migration threshold', () => {
-    const bad = entry();
+    const bad = snapshot();
     (bad.config as { migrationBaseThreshold: bigint }).migrationBaseThreshold = 1n;
-    expect(configSafety(bad)).toContain('migrationBaseThreshold must be 0');
+    expect(templateSafety(bad)).toContain('migrationBaseThreshold must be 0');
+  });
+
+  it('derives own config with wallet as fee/LP/leftover recipient', () => {
+    const owner = '0x4b5b9477544486c4e875f0bf9c9945b9b717d7be' as const;
+    const config = deriveOwnConfig(snapshot(), owner);
+    expect(config.partnerRecipient).toBe(owner);
+    expect(config.leftoverReceiver).toBe(owner);
+    expect(config.liquidityDistribution.partner).toBe(owner);
+    // Economics inherited unchanged from the template.
+    expect(config.totalSupply).toBe(2000000000000000n);
+    expect(config.migrationQuoteThreshold).toBe(500000000000000n);
+    expect(config.migrationBaseThreshold).toBe(0n);
+    expect(config.poolCreationFee).toBe(0n);
   });
 });
