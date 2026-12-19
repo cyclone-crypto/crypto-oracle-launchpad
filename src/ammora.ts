@@ -270,5 +270,16 @@ export async function approvalTxs(
   return plans.flatMap((plan) => plan.transactions.map((tx) => ({ ...tx })));
 }
 
+/** Slippage input must be an integer 0..10000 bps; NaN/negative/huge
+ * values would otherwise reach the SDK swap plan unchecked. */
+export function parseSlippageBps(raw: string): number {
+  if (!raw.trim()) throw new Error('Slippage must be an integer between 0 and 10000 bps.');
+  const value = Number(raw);
+  if (!Number.isInteger(value) || value < 0 || value > 10_000) {
+    throw new Error('Slippage must be an integer between 0 and 10000 bps.');
+  }
+  return value;
+}
+
 export { formatUnits, parseUnits, isAddress };
 export type { Address, AmmoraV4Config, AmmoraV4ConfigSnapshot };

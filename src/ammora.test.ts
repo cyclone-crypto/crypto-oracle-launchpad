@@ -5,6 +5,7 @@ import {
   TEMPLATE_CONFIG_ID,
   deriveOwnConfig,
   launch,
+  parseSlippageBps,
   templateSafety,
   wrappedNative,
   type AmmoraV4ConfigSnapshot,
@@ -151,5 +152,18 @@ describe('Ammora deployment', () => {
     expect(config.migrationQuoteThreshold).toBe(500000000000000n);
     expect(config.migrationBaseThreshold).toBe(0n);
     expect(config.poolCreationFee).toBe(0n);
+  });
+});
+
+describe('parseSlippageBps (audit 19 Dec 2026)', () => {
+  it('accepts integer bps in range', () => {
+    expect(parseSlippageBps('0')).toBe(0);
+    expect(parseSlippageBps('100')).toBe(100);
+    expect(parseSlippageBps('10000')).toBe(10_000);
+  });
+  it('rejects NaN, negative, fractional and over-100% slippage', () => {
+    for (const bad of ['abc', '', '-1', '1.5', '10001', 'Infinity']) {
+      expect(() => parseSlippageBps(bad)).toThrow();
+    }
   });
 });

@@ -9,8 +9,10 @@ import {
   formatUnits,
   isAddress,
   launch,
+  injectedProvider,
   loadTemplate,
   parseLaunchReceipt,
+  parseSlippageBps,
   parseUnits,
   planAtomicLaunch,
   publicClient,
@@ -38,7 +40,6 @@ export default function App() {
   const [metadataURI, setMetadataURI] = useState('');
   const [creatorMetadataURI, setCreatorMetadataURI] = useState('');
   const [curve, setCurve] = useState('');
-  const [baseDecimals, setBaseDecimals] = useState(9);
   const [state, setState] = useState<CurveState>();
   const [progress, setProgress] = useState<Progress>();
   const [direction, setDirection] = useState<'buy' | 'sell'>('buy');
@@ -72,6 +73,28 @@ export default function App() {
     const saved = localStorage.getItem('crypto-oracle-launchpad-curve');
     if (saved) setCurve(saved);
   }, [refreshTemplate]);
+
+  // Keep UI state honest when the user switches account/chain in the
+  // wallet; otherwise requireWallet() would pass on stale values.
+  useEffect(() => {
+    const provider = injectedProvider();
+    if (!provider?.on) return;
+    const onAccounts = (...args: never[]) => {
+      const accounts = args[0] as unknown as string[];
+      setAccount(
+        accounts?.[0] && isAddress(accounts[0]) ? (accounts[0] as Address) : undefined,
+      );
+    };
+    const onChain = (...args: never[]) => {
+      setChainId(Number.parseInt(args[0] as unknown as string, 16));
+    };
+    provider.on('accountsChanged', onAccounts);
+    provider.on('chainChanged', onChain);
+    return () => {
+      provider.removeListener?.('accountsChanged', onAccounts);
+      provider.removeListener?.('chainChanged', onChain);
+    };
+  }, []);
 
   async function onConnect() {
     setBusy('wallet');
@@ -138,9 +161,11 @@ export default function App() {
     ]);
     setState(nextState);
     setProgress(nextProgress);
-    setBaseDecimals(await tokenDecimals(nextState.baseToken));
+    const decimals = await tokenDecimals(nextState.baseToken);
     localStorage.setItem('crypto-oracle-launchpad-curve', curve);
-    return { client, nextState, nextProgress };
+    // Return fresh decimals: callers must not read the baseDecimals
+    // state value from a previous curve in the same tick.
+    return { client, nextState, nextProgress, decimals };
   }
 
   async function onLoadCurve() {
@@ -158,8 +183,8 @@ export default function App() {
   async function onQuote() {
     setBusy('quote');
     try {
-      const { client, nextState } = await loadCurve();
-      const decimals = direction === 'buy' ? 18 : baseDecimals;
+      const { client, nextState, decimals: freshDecimals } = await loadCurve();
+      const decimals = direction === 'buy' ? 18 : freshDecimals;
       const raw = parseUnits(amount || '0', decimals);
       if (raw <= 0n) throw new Error('Amount must be above zero.');
       const nextQuote = await client.quoteExactInput(raw, direction === 'sell');
@@ -180,15 +205,15 @@ export default function App() {
     setBusy('swap');
     try {
       const from = requireWallet();
-      const { client, nextState } = await loadCurve();
+      const { client, nextState, decimals: freshDecimals } = await loadCurve();
       if (nextState.status !== 1) throw new Error(`Curve is not Active (status ${nextState.status}).`);
-      const decimals = direction === 'buy' ? 18 : baseDecimals;
+      const decimals = direction === 'buy' ? 18 : freshDecimals;
       const raw = parseUnits(amount || '0', decimals);
       const plan = await client.planSwapExactInput({
         includedAmountIn: raw,
         baseForQuote: direction === 'sell',
         allowPartialFill: false,
-        slippageBps: Number(slippage),
+        slippageBps: parseSlippageBps(slippage),
         recipient: from,
         deadline: BigInt(Math.floor(Date.now() / 1000) + 600),
       });
