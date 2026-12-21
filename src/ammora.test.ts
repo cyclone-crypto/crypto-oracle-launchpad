@@ -5,6 +5,7 @@ import {
   TEMPLATE_CONFIG_ID,
   deriveOwnConfig,
   launch,
+  parseAmount,
   parseSlippageBps,
   templateSafety,
   wrappedNative,
@@ -159,11 +160,27 @@ describe('parseSlippageBps (audit 19 Dec 2026)', () => {
   it('accepts integer bps in range', () => {
     expect(parseSlippageBps('0')).toBe(0);
     expect(parseSlippageBps('100')).toBe(100);
-    expect(parseSlippageBps('10000')).toBe(10_000);
+    expect(parseSlippageBps('5000')).toBe(5_000);
   });
   it('rejects NaN, negative, fractional and over-100% slippage', () => {
-    for (const bad of ['abc', '', '-1', '1.5', '10001', 'Infinity']) {
+    for (const bad of ['abc', '', '-1', '1.5', '5001', '10000', 'Infinity']) {
       expect(() => parseSlippageBps(bad)).toThrow();
     }
+  });
+});
+
+describe('parseAmount (audit 21 Dec 2026)', () => {
+  it('scales at token decimals', () => {
+    expect(parseAmount('0.001', 18)).toBe(1000000000000000n);
+    expect(parseAmount('1.5', 9)).toBe(1500000000n);
+    expect(parseAmount(' .5 ', 18)).toBe(500000000000000000n);
+  });
+  it('rejects zero, negative, exponent and silent truncation', () => {
+    for (const bad of ['0', '0.0', '-1', '1e3', '', 'abc', '1,000']) {
+      expect(() => parseAmount(bad, 18)).toThrow();
+    }
+    // parseUnits would truncate these to 0 / exactly 1 at 9 decimals.
+    expect(() => parseAmount('0.0000000001', 9)).toThrow();
+    expect(() => parseAmount('1.0000000001', 9)).toThrow();
   });
 });

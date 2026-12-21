@@ -270,14 +270,35 @@ export async function approvalTxs(
   return plans.flatMap((plan) => plan.transactions.map((tx) => ({ ...tx })));
 }
 
-/** Slippage input must be an integer 0..10000 bps; NaN/negative/huge
- * values would otherwise reach the SDK swap plan unchecked. */
+/** Slippage input must be an integer 0..5000 bps; NaN/negative/huge
+ * values would otherwise reach the SDK swap plan unchecked, and
+ * 10000 bps (100%) would set minimumAmountOut to 0. */
 export function parseSlippageBps(raw: string): number {
-  if (!raw.trim()) throw new Error('Slippage must be an integer between 0 and 10000 bps.');
+  if (!raw.trim()) throw new Error('Slippage must be an integer between 0 and 5000 bps.');
   const value = Number(raw);
-  if (!Number.isInteger(value) || value < 0 || value > 10_000) {
-    throw new Error('Slippage must be an integer between 0 and 10000 bps.');
+  if (!Number.isInteger(value) || value < 0 || value > 5_000) {
+    throw new Error('Slippage must be an integer between 0 and 5000 bps.');
   }
+  return value;
+}
+
+/**
+ * Parse a user amount at the token's decimals. parseUnits alone silently
+ * truncates excess fractional digits (0.0000000001 at 9 decimals -> 0,
+ * 1.0000000001 -> exactly 1) and accepts negatives, so validate the
+ * shape, the fractional length and positivity here.
+ */
+export function parseAmount(raw: string, decimals: number): bigint {
+  const text = raw.trim();
+  if (!/^\d+(\.\d+)?$/.test(text) && !/^\.\d+$/.test(text)) {
+    throw new Error('Amount must be a positive decimal number.');
+  }
+  const frac = text.split('.')[1] ?? '';
+  if (frac.length > decimals) {
+    throw new Error(`Amount has more than ${decimals} decimal places for this token.`);
+  }
+  const value = parseUnits(text, decimals);
+  if (value <= 0n) throw new Error('Amount must be above zero.');
   return value;
 }
 

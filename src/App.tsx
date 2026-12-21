@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CHAIN_ID,
   EXPLORER,
@@ -11,14 +11,15 @@ import {
   launch,
   injectedProvider,
   loadTemplate,
+  parseAmount,
   parseLaunchReceipt,
   parseSlippageBps,
-  parseUnits,
   planAtomicLaunch,
   publicClient,
   sendAndWait,
   sendAndWaitReceipt,
   tokenDecimals,
+  wrappedNative,
   type Address,
   type AmmoraV4ConfigSnapshot,
 } from './ammora';
@@ -46,6 +47,8 @@ export default function App() {
   const [amount, setAmount] = useState('0.001');
   const [slippage, setSlippage] = useState('100');
   const [quote, setQuote] = useState<Quote>();
+  const [quoteMeta, setQuoteMeta] = useState<{ direction: 'buy' | 'sell'; outDecimals: number; inDecimals: number }>();
+  const busyRef = useRef('');
   const [busy, setBusy] = useState('');
   const [status, setStatus] = useState('Loading Ammora V4 template config from GIWA Sepolia…');
   const [hashes, setHashes] = useState<string[]>([]);
@@ -114,6 +117,19 @@ export default function App() {
     }
   }
 
+  // One operation at a time: busy state alone cannot stop a double-tap
+  // (or launch+swap together) before React re-renders.
+  function beginOp(op: string): boolean {
+    if (busyRef.current) return false;
+    busyRef.current = op;
+    setBusy(op);
+    return true;
+  }
+  function endOp() {
+    busyRef.current = '';
+    setBusy('');
+  }
+
   function requireWallet(): Address {
     if (!account) throw new Error('Connect wallet first.');
     if (chainId !== CHAIN_ID) throw new Error(`Wrong chain. Use GIWA Sepolia ${CHAIN_ID}.`);
@@ -121,10 +137,16 @@ export default function App() {
   }
 
   async function onLaunch() {
-    setBusy('launch');
+    if (!beginOp('launch')) return;
     try {
       const from = requireWallet();
-      if (!name.trim() || !symbol.trim()) throw new Error('Token name and symbol are required.');
+      if (!name.trim() || name.trim().length > 64) throw new Error('Token name is required (max 64 chars).');
+      if (!/^[A-Za-z0-9]{1,12}$/.test(symbol.trim())) throw new Error('Symbol must be 1-12 letters/digits.');
+      for (const uri of [metadataURI.trim(), creatorMetadataURI.trim()]) {
+        if (uri && (uri.length > 512 || !/^(ipfs:\/\/|https:\/\/)/.test(uri))) {
+          throw new Error('Metadata URI must start with ipfs:// or https:// (max 512 chars).');
+        }
+      }
       const plan = await planAtomicLaunch({
         account: from,
         name: name.trim(),
@@ -139,16 +161,21 @@ export default function App() {
       );
       const { hash, receipt } = await sendAndWaitReceipt(from, plan.tx);
       setHashes((h) => [hash, ...h]);
-      const created = parseLaunchReceipt(receipt);
-      setCurve(created.curve);
-      localStorage.setItem('crypto-oracle-launchpad-curve', created.curve);
-      setStatus(
-        `Launch confirmed: Config #${created.configId.toString()} · token ${created.token} · curve ${created.curve}`,
-      );
+      try {
+        const created = parseLaunchReceipt(receipt);
+        setCurve(created.curve);
+        localStorage.setItem('crypto-oracle-launchpad-curve', created.curve);
+        setStatus(
+          `Launch confirmed: Config #${created.configId.toString()} · token ${created.token} · curve ${created.curve}`,
+        );
+      } catch (e) {
+        // The tx succeeded; never report it as failed (user might relaunch).
+        setStatus(`Launch confirmed: ${hash} · receipt parse failed (${errText(e)}); read token/curve from the explorer, do not relaunch.`);
+      }
     } catch (e) {
       setStatus(`Launch failed: ${errText(e)}`);
     } finally {
-      setBusy('');
+      endOp();
     }
   }
 
@@ -159,9 +186,17 @@ export default function App() {
       client.getState(),
       client.getMigrationProgressAtBlock(await publicClient.getBlockNumber()),
     ]);
+    // The trade UI is WETH-only (18 decimals hardcoded, labelled WETH):
+    // a curve quoted in another token would scale buy amounts wrongly.
+    if (nextState.quoteToken.toLowerCase() !== wrappedNative.toLowerCase()) {
+      throw new Error(`Curve quote token ${nextState.quoteToken} is not GIWA WETH; this UI trades WETH curves only.`);
+    }
+    const decimals = await tokenDecimals(nextState.baseToken);
+    if (!Number.isInteger(decimals) || decimals < 0 || decimals > 36) {
+      throw new Error(`Base token decimals ${decimals} are implausible; refusing to scale amounts.`);
+    }
     setState(nextState);
     setProgress(nextProgress);
-    const decimals = await tokenDecimals(nextState.baseToken);
     localStorage.setItem('crypto-oracle-launchpad-curve', curve);
     // Return fresh decimals: callers must not read the baseDecimals
     // state value from a previous curve in the same tick.
@@ -181,34 +216,35 @@ export default function App() {
   }
 
   async function onQuote() {
-    setBusy('quote');
+    if (!beginOp('quote')) return;
     try {
       const { client, nextState, decimals: freshDecimals } = await loadCurve();
       const decimals = direction === 'buy' ? 18 : freshDecimals;
-      const raw = parseUnits(amount || '0', decimals);
-      if (raw <= 0n) throw new Error('Amount must be above zero.');
+      const raw = parseAmount(amount, decimals);
       const nextQuote = await client.quoteExactInput(raw, direction === 'sell');
+      const outDecimals = direction === 'buy' ? freshDecimals : 18;
       setQuote(nextQuote);
+      setQuoteMeta({ direction, outDecimals, inDecimals: decimals });
       setStatus(
         nextState.status === 1
-          ? `Quote ready · out ${nextQuote.amountOut.toString()} raw · fee ${nextQuote.fee.toString()} raw.`
+          ? `Quote ready · out ${formatUnits(nextQuote.amountOut, outDecimals)} ${direction === 'buy' ? 'tokens' : 'WETH'} · fee ${nextQuote.fee.toString()} raw.`
           : `Curve status is ${nextState.status}; trading may be closed.`,
       );
     } catch (e) {
       setStatus(`Quote failed: ${errText(e)}`);
     } finally {
-      setBusy('');
+      endOp();
     }
   }
 
   async function onSwap() {
-    setBusy('swap');
+    if (!beginOp('swap')) return;
     try {
       const from = requireWallet();
       const { client, nextState, decimals: freshDecimals } = await loadCurve();
       if (nextState.status !== 1) throw new Error(`Curve is not Active (status ${nextState.status}).`);
       const decimals = direction === 'buy' ? 18 : freshDecimals;
-      const raw = parseUnits(amount || '0', decimals);
+      const raw = parseAmount(amount, decimals);
       const plan = await client.planSwapExactInput({
         includedAmountIn: raw,
         baseForQuote: direction === 'sell',
@@ -218,6 +254,7 @@ export default function App() {
         deadline: BigInt(Math.floor(Date.now() / 1000) + 600),
       });
       setQuote(plan.quote);
+      setQuoteMeta({ direction, outDecimals: direction === 'buy' ? freshDecimals : 18, inDecimals: decimals });
       const approvals = await approvalTxs(from, plan.approvalRequirements);
       for (const tx of approvals) {
         setStatus(`Approve ${short(tx.to)} in wallet…`);
@@ -225,21 +262,25 @@ export default function App() {
         setHashes((h) => [hash, ...h]);
       }
       setStatus(
-        `Review swap in wallet: min out ${plan.quote.minimumAmountOut.toString()} raw, recipient ${short(from)}.`,
+        `Review swap in wallet: min out ${formatUnits(plan.quote.minimumAmountOut, direction === 'buy' ? freshDecimals : 18)} ${direction === 'buy' ? 'tokens' : 'WETH'}, recipient ${short(from)}.`,
       );
       const hash = await sendAndWait(from, plan.transaction);
       setHashes((h) => [hash, ...h]);
-      await loadCurve();
-      setStatus(`Swap confirmed: ${hash}`);
+      try {
+        await loadCurve();
+        setStatus(`Swap confirmed: ${hash}`);
+      } catch (e) {
+        setStatus(`Swap confirmed: ${hash} · curve refresh failed (${errText(e)}).`);
+      }
     } catch (e) {
       setStatus(`Swap failed: ${errText(e)}`);
     } finally {
-      setBusy('');
+      endOp();
     }
   }
 
   async function onMigrate() {
-    setBusy('migrate');
+    if (!beginOp('migrate')) return;
     try {
       const from = requireWallet();
       if (!isAddress(curve)) throw new Error('Enter a valid ALC curve address.');
@@ -263,12 +304,16 @@ export default function App() {
       setStatus(`Review migration in wallet: ${short(plan.transaction.to)}.`);
       const hash = await sendAndWait(from, plan.transaction);
       setHashes((h) => [hash, ...h]);
-      await loadCurve();
-      setStatus(`Graduation confirmed: ${hash}`);
+      try {
+        await loadCurve();
+        setStatus(`Graduation confirmed: ${hash}`);
+      } catch (e) {
+        setStatus(`Graduation confirmed: ${hash} · curve refresh failed (${errText(e)}).`);
+      }
     } catch (e) {
       setStatus(`Graduation failed: ${errText(e)}`);
     } finally {
-      setBusy('');
+      endOp();
     }
   }
 
@@ -333,7 +378,7 @@ export default function App() {
 
         <section className="card">
           <h2>2 · Trade &amp; graduate</h2>
-          <label>ALC curve address<input value={curve} onChange={(e) => setCurve(e.target.value.trim())} placeholder="0x…" /></label>
+          <label>ALC curve address<input value={curve} onChange={(e) => { setCurve(e.target.value.trim()); setState(undefined); setProgress(undefined); setQuote(undefined); }} placeholder="0x…" /></label>
           <button className="wide" onClick={onLoadCurve} disabled={busy === 'curve'}>Load curve</button>
           {state && progress && (
             <dl>
@@ -347,18 +392,19 @@ export default function App() {
           )}
           <div className="row">
             <label>Side
-              <select value={direction} onChange={(e) => setDirection(e.target.value as 'buy' | 'sell')}>
+              <select value={direction} onChange={(e) => { setDirection(e.target.value as 'buy' | 'sell'); setQuote(undefined); }}>
                 <option value="buy">Buy with WETH</option>
                 <option value="sell">Sell token</option>
               </select>
             </label>
-            <label>Amount<input inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} /></label>
-            <label>Slippage bps<input inputMode="numeric" value={slippage} onChange={(e) => setSlippage(e.target.value)} /></label>
+            <label>Amount<input inputMode="decimal" value={amount} onChange={(e) => { setAmount(e.target.value); setQuote(undefined); }} /></label>
+            <label>Slippage bps (max 5000)<input inputMode="numeric" value={slippage} onChange={(e) => setSlippage(e.target.value)} /></label>
           </div>
-          {quote && (
+          {quote && quoteMeta && (
             <p className="hint">
-              Quote out {quote.amountOut.toString()} raw · fee {quote.fee.toString()} raw ·
-              left {quote.amountLeft.toString()} raw
+              Quote out {formatUnits(quote.amountOut, quoteMeta.outDecimals)} {quoteMeta.direction === 'buy' ? 'tokens' : 'WETH'} ·
+              fee {quote.fee.toString()} raw ·
+              left {formatUnits(quote.amountLeft, quoteMeta.inDecimals)}
             </p>
           )}
           <div className="row">
