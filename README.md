@@ -13,14 +13,13 @@ signed by the visitor's own EVM wallet.
 - Config: the app creates the visitor's OWN V4 Config, derived from the
   pinned on-chain template Config #10 (concentrated graduation, WETH quote,
   `migrationBaseThreshold = 0`, hash pinned and checked fail-closed).
-  Economics are inherited unchanged (2,000,000 supply, 9 decimals, 125 bps
-  curve fee, 0.0005 WETH graduation target, 0 ETH pool-creation fee);
+  Economics are inherited except the Builder Program 1.5% owner fee (2,000,000 supply, 9 decimals, 150 bps (1.5%) owner/curve fee, 0.0005 WETH graduation target, 0 ETH pool-creation fee);
   fee/LP/leftover recipients become the connected wallet. The app adds no
   fee of its own. Quarantined Config #6 is never used.
 
 ## Proof of SDK usage
 
-- Package pinned exactly: `@ammora-protocol/sdk@0.3.9` (+ `viem`).
+- Package pinned exactly: `@ammora-protocol/sdk@0.4.4` (+ `viem`).
 - Deployment pinned from SDK: `giwaSepoliaAutoRouteDeployment`
   (chain 91342, launch protocolVersion 4, factory
   `0x35353a2Dab7426EcCAe6f5FB267702a542ab68fA`, config registry

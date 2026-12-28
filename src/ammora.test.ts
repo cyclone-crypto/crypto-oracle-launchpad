@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   CHAIN_ID,
+  OWNER_FEE_BPS,
   TEMPLATE_CONFIG_HASH,
   TEMPLATE_CONFIG_ID,
   deriveOwnConfig,
@@ -148,7 +149,9 @@ describe('Ammora deployment', () => {
     expect(config.partnerRecipient).toBe(owner);
     expect(config.leftoverReceiver).toBe(owner);
     expect(config.liquidityDistribution.partner).toBe(owner);
-    // Economics inherited unchanged from the template.
+    expect(OWNER_FEE_BPS).toBe(150);
+    expect(config.cliffFeeBps).toBe(150);
+    // Other economics inherited unchanged from the template.
     expect(config.totalSupply).toBe(2000000000000000n);
     expect(config.migrationQuoteThreshold).toBe(500000000000000n);
     expect(config.migrationBaseThreshold).toBe(0n);

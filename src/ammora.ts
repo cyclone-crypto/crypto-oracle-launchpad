@@ -29,6 +29,7 @@ import {
 } from 'viem';
 
 export const CHAIN_ID = 91342;
+export const OWNER_FEE_BPS = 150; // 1.5% launchpad owner fee (Builder Program preset)
 export const EXPLORER = 'https://sepolia-explorer.giwa.io';
 const deployment = giwaSepoliaAutoRouteDeployment;
 if (deployment.chain.id !== CHAIN_ID || deployment.contracts.launch.protocolVersion !== 4) {
@@ -57,7 +58,7 @@ export const publicClient = createPublicClient({
   transport: fallback(rpcUrls.map((url) => http(url, { timeout: 20_000, retryCount: 1 }))),
 });
 
-// V4 flow (SDK 0.3.9 / Ammora launchpad guide): the deployed registry is
+// V4 flow (SDK 0.4.4 / Ammora launchpad guide): the deployed registry is
 // protocol V4, so configs must be read with getAmmoraV4ConfigAtBlock — the
 // legacy ALCClient (segmented V3 ABI) cannot decode them. The launchpad
 // creates its OWN reusable Config derived from a qualified on-chain template
@@ -119,7 +120,8 @@ export async function loadTemplate(): Promise<AmmoraV4ConfigSnapshot> {
 
 /**
  * Derive the launchpad's own Config from the template: economics, curve
- * segments, fees and graduation are inherited unchanged; only the fee/LP/
+ * segments and graduation are inherited; cliff fee is set to the
+ * Builder Program 1.5% owner-fee preset and fee/LP/
  * leftover recipients become the connected wallet (the Config owner and
  * token Creator are that same wallet in this flow).
  */
@@ -129,6 +131,7 @@ export function deriveOwnConfig(
 ): AmmoraV4Config {
   const config: AmmoraV4Config = {
     ...template.config,
+    cliffFeeBps: OWNER_FEE_BPS,
     partnerRecipient: owner,
     leftoverReceiver: owner,
     liquidityDistribution: {

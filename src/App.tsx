@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import {
   CHAIN_ID,
+  OWNER_FEE_BPS,
   EXPLORER,
   TEMPLATE_CONFIG_ID,
   approvalTxs,
@@ -358,7 +359,7 @@ export default function App() {
               <div><dt>Your Config</dt><dd>Created for your wallet in the launch tx</dd></div>
               <div><dt>Supply</dt><dd>{formatUnits(template.config.totalSupply, template.config.tokenDecimals)} tokens · {template.config.tokenDecimals} decimals</dd></div>
               <div><dt>Pool-creation fee</dt><dd>{formatUnits(template.config.poolCreationFee, 18)} ETH</dd></div>
-              <div><dt>Curve fee</dt><dd>{template.config.cliffFeeBps} bps</dd></div>
+              <div><dt>Owner fee</dt><dd>{OWNER_FEE_BPS} bps (1.5%)</dd></div>
               <div><dt>Creator share</dt><dd>{template.config.creatorShareOfNonProtocolBps} bps of non-protocol fees</dd></div>
               <div><dt>Graduation target</dt><dd>{formatUnits(template.config.migrationQuoteThreshold, 18)} WETH</dd></div>
               <div><dt>Fee / LP / leftover recipient</dt><dd>{account ? short(account) : 'your connected wallet'}</dd></div>
@@ -373,7 +374,7 @@ export default function App() {
           <button className="primary wide" onClick={onLaunch} disabled={!account || !template || busy === 'launch'}>
             {busy === 'launch' ? 'Launching…' : 'Create Config + Launch with Ammora SDK'}
           </button>
-          <p className="hint">Factory {short(launch.factory)} · Registry {short(launch.configRegistry)}. One wallet transaction registers your own V4 Config (template economics, your wallet as fee/LP/leftover recipient) and creates the token + curve. Simulated before signing.</p>
+          <p className="hint">Factory {short(launch.factory)} · Registry {short(launch.configRegistry)}. One wallet transaction registers your own V4 Config (template economics with 1.5% owner fee, your wallet as fee/LP/leftover recipient) and creates the token + curve. Simulated before signing.</p>
         </section>
 
         <section className="card">
@@ -438,7 +439,7 @@ export default function App() {
       )}
 
       <footer>
-        Built with @ammora-protocol/sdk 0.3.9 · GIWA Sepolia testnet · no private keys,
+        Built with @ammora-protocol/sdk 0.4.4 · owner fee 1.5% · GIWA Sepolia testnet · no private keys,
         no server custody. Verify chain {CHAIN_ID} in your wallet before signing.
       </footer>
     </main>
