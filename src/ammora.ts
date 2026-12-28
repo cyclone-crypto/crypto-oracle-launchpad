@@ -89,6 +89,10 @@ export function templateSafety(snapshot: AmmoraV4ConfigSnapshot): string[] {
     issues.push('template hash changed');
   }
   if (!snapshot.enabled) issues.push('template disabled');
+  if (snapshot.feePolicy.toLowerCase() !== launch.feePolicy.toLowerCase()) {
+    issues.push('fee policy is not the pinned deployment policy');
+  }
+  if (snapshot.config.startSqrtPrice <= 0n) issues.push('start price is zero');
   if (snapshot.config.migrationBaseThreshold !== 0n) {
     issues.push('migrationBaseThreshold must be 0');
   }
@@ -155,10 +159,14 @@ export function injectedProvider(): Injected | undefined {
 export async function connectWallet(): Promise<{ account: Address; chainId: number }> {
   const provider = injectedProvider();
   if (!provider) throw new Error('No EVM wallet found. Open this page in MetaMask browser.');
-  const accounts = (await provider.request({ method: 'eth_requestAccounts' })) as string[];
-  if (!accounts[0] || !isAddress(accounts[0])) throw new Error('Wallet returned no account.');
+  const requested = (await provider.request({ method: 'eth_requestAccounts' })) as string[];
+  if (!requested[0] || !isAddress(requested[0])) throw new Error('Wallet returned no account.');
   await ensureGiwa(provider);
+  // Re-read after the chain switch: the selected account can change while
+  // the wallet prompts are open, and stale accounts must never be used.
+  const accounts = (await provider.request({ method: 'eth_accounts' })) as string[];
   const chainHex = (await provider.request({ method: 'eth_chainId' })) as string;
+  if (!accounts[0] || !isAddress(accounts[0])) throw new Error('Wallet returned no account.');
   return { account: accounts[0], chainId: Number.parseInt(chainHex, 16) };
 }
 
@@ -179,6 +187,12 @@ export async function ensureGiwa(provider: Injected): Promise<void> {
         blockExplorerUrls: [EXPLORER],
       }],
     });
+    // Some wallets add the chain without switching to it.
+    await provider.request({ method: 'wallet_switchEthereumChain', params: [{ chainId: chainHex }] });
+  }
+  const active = (await provider.request({ method: 'eth_chainId' })) as string;
+  if (Number.parseInt(active, 16) !== CHAIN_ID) {
+    throw new Error(`Wallet is not on GIWA Sepolia ${CHAIN_ID}.`);
   }
 }
 
@@ -193,10 +207,18 @@ export type Tx = { to: Address; data: Hex; value?: bigint };
 export async function sendAndWaitReceipt(
   account: Address,
   tx: Tx,
+  onBroadcast?: (hash: Hex) => void,
 ): Promise<{ hash: Hex; receipt: TransactionReceipt }> {
   const provider = injectedProvider();
   if (!provider) throw new Error('No EVM wallet found.');
+  if (!isAddress(tx.to) || (tx.value ?? 0n) < 0n) throw new Error('Invalid transaction plan.');
   await ensureGiwa(provider);
+  // The selected account may have changed since Connect; never sign from
+  // (or credit recipients to) a stale account.
+  const accounts = (await provider.request({ method: 'eth_accounts' })) as string[];
+  if (!accounts.some((a) => a.toLowerCase() === account.toLowerCase())) {
+    throw new Error('Wallet account changed. Reconnect wallet and retry.');
+  }
   // Simulate first so a doomed transaction is explained before the wallet opens.
   await publicClient.call({ account, to: tx.to, data: tx.data, value: tx.value ?? 0n });
   const hash = await walletClient(account).sendTransaction({
@@ -206,13 +228,31 @@ export async function sendAndWaitReceipt(
     data: tx.data,
     value: tx.value ?? 0n,
   });
-  const receipt = await publicClient.waitForTransactionReceipt({ hash, timeout: 120_000 });
+  onBroadcast?.(hash);
+  let receipt: TransactionReceipt;
+  try {
+    receipt = await publicClient.waitForTransactionReceipt({ hash, timeout: 120_000 });
+  } catch (e) {
+    // A timeout does NOT mean failure: the tx may still confirm. Reporting
+    // it as failed could make the user launch/swap a second time.
+    if ((e as { name?: string })?.name === 'WaitForTransactionReceiptTimeoutError') {
+      throw new Error(
+        `Transaction broadcast but not confirmed within 120s: ${hash}. ` +
+          'Check the explorer before retrying — do not resend.',
+      );
+    }
+    throw e;
+  }
   if (receipt.status !== 'success') throw new Error(`Transaction reverted: ${hash}`);
   return { hash, receipt };
 }
 
-export async function sendAndWait(account: Address, tx: Tx): Promise<Hex> {
-  return (await sendAndWaitReceipt(account, tx)).hash;
+export async function sendAndWait(
+  account: Address,
+  tx: Tx,
+  onBroadcast?: (hash: Hex) => void,
+): Promise<Hex> {
+  return (await sendAndWaitReceipt(account, tx, onBroadcast)).hash;
 }
 
 /**
@@ -240,6 +280,9 @@ export async function planAtomicLaunch(args: {
     callback: zeroAddress,
     callbackData: '0x',
   });
+  if (built.value !== template.config.poolCreationFee) {
+    throw new Error('Launch value does not match the template pool-creation fee.');
+  }
   return {
     tx: { to: launch.factory, data: built.data, value: built.value },
     template,
@@ -270,15 +313,26 @@ export async function approvalTxs(
   requirements: readonly { token: Address; spender: Address; amount: bigint }[],
 ): Promise<Tx[]> {
   const plans = await planERC20Approvals(publicClient, account, requirements);
-  return plans.flatMap((plan) => plan.transactions.map((tx) => ({ ...tx })));
+  const txs = plans.flatMap((plan) => plan.transactions.map((tx) => ({ ...tx })));
+  // Approvals must go to the token contract itself and carry no ETH value.
+  const tokens = new Set(requirements.map((r) => r.token.toLowerCase()));
+  for (const tx of txs) {
+    if (!tokens.has(tx.to.toLowerCase()) || (tx.value ?? 0n) !== 0n) {
+      throw new Error('Unexpected approval transaction plan; refusing to sign.');
+    }
+  }
+  return txs;
 }
 
 /** Slippage input must be an integer 0..5000 bps; NaN/negative/huge
  * values would otherwise reach the SDK swap plan unchecked, and
  * 10000 bps (100%) would set minimumAmountOut to 0. */
 export function parseSlippageBps(raw: string): number {
-  if (!raw.trim()) throw new Error('Slippage must be an integer between 0 and 5000 bps.');
-  const value = Number(raw);
+  // Digits only: Number() alone would accept '1e3', '0x10' and '+100'.
+  if (!/^\d+$/.test(raw.trim())) {
+    throw new Error('Slippage must be an integer between 0 and 5000 bps.');
+  }
+  const value = Number(raw.trim());
   if (!Number.isInteger(value) || value < 0 || value > 5_000) {
     throw new Error('Slippage must be an integer between 0 and 5000 bps.');
   }
@@ -293,6 +347,7 @@ export function parseSlippageBps(raw: string): number {
  */
 export function parseAmount(raw: string, decimals: number): bigint {
   const text = raw.trim();
+  if (text.length > 80) throw new Error('Amount is implausibly large.');
   if (!/^\d+(\.\d+)?$/.test(text) && !/^\.\d+$/.test(text)) {
     throw new Error('Amount must be a positive decimal number.');
   }
@@ -303,6 +358,29 @@ export function parseAmount(raw: string, decimals: number): bigint {
   const value = parseUnits(text, decimals);
   if (value <= 0n) throw new Error('Amount must be above zero.');
   return value;
+}
+
+/** Launch form validation: no control characters on-chain, metadata URIs
+ * must be clean ipfs:// or https:// with no whitespace. */
+export function validateLaunchInputs(args: {
+  name: string;
+  symbol: string;
+  metadataURI: string;
+  creatorMetadataURI: string;
+}): { name: string; symbol: string; metadataURI: string; creatorMetadataURI: string } {
+  const name = args.name.trim();
+  const symbol = args.symbol.trim().toUpperCase();
+  if (!name || name.length > 64 || /[\u0000-\u001f\u007f]/.test(name)) {
+    throw new Error('Token name is required (max 64 chars, no control characters).');
+  }
+  if (!/^[A-Z0-9]{1,12}$/.test(symbol)) throw new Error('Symbol must be 1-12 letters/digits.');
+  const uris = [args.metadataURI.trim(), args.creatorMetadataURI.trim()];
+  for (const uri of uris) {
+    if (uri && (uri.length > 512 || !/^(ipfs:\/\/|https:\/\/)\S+$/.test(uri))) {
+      throw new Error('Metadata URI must start with ipfs:// or https://, no spaces (max 512 chars).');
+    }
+  }
+  return { name, symbol, metadataURI: uris[0], creatorMetadataURI: uris[1] };
 }
 
 export { formatUnits, parseUnits, isAddress };

@@ -9,6 +9,7 @@ import {
   parseAmount,
   parseSlippageBps,
   templateSafety,
+  validateLaunchInputs,
   wrappedNative,
   type AmmoraV4ConfigSnapshot,
 } from './ammora';
@@ -185,5 +186,27 @@ describe('parseAmount (audit 21 Dec 2026)', () => {
     // parseUnits would truncate these to 0 / exactly 1 at 9 decimals.
     expect(() => parseAmount('0.0000000001', 9)).toThrow();
     expect(() => parseAmount('1.0000000001', 9)).toThrow();
+  });
+});
+
+describe('audit 28 Dec 2026 hardening', () => {
+  it('rejects scientific/hex slippage and implausible amounts', () => {
+    for (const bad of ['1e3', '0x10', '+100', '10.0']) {
+      expect(() => parseSlippageBps(bad)).toThrow();
+    }
+    expect(() => parseAmount('9'.repeat(81), 18)).toThrow();
+  });
+  it('validates launch inputs', () => {
+    expect(
+      validateLaunchInputs({ name: ' Oracle ', symbol: 'orc', metadataURI: 'ipfs://abc', creatorMetadataURI: '' }),
+    ).toEqual({ name: 'Oracle', symbol: 'ORC', metadataURI: 'ipfs://abc', creatorMetadataURI: '' });
+    expect(() => validateLaunchInputs({ name: 'a\nb', symbol: 'ORC', metadataURI: '', creatorMetadataURI: '' })).toThrow();
+    expect(() => validateLaunchInputs({ name: 'A', symbol: 'ORC', metadataURI: 'https://x y', creatorMetadataURI: '' })).toThrow();
+    expect(() => validateLaunchInputs({ name: 'A', symbol: 'ORC!', metadataURI: '', creatorMetadataURI: '' })).toThrow();
+  });
+  it('blocks a template with a foreign fee policy', () => {
+    const bad = snapshot();
+    (bad as { feePolicy: string }).feePolicy = '0x0000000000000000000000000000000000000001';
+    expect(templateSafety(bad)).toContain('fee policy is not the pinned deployment policy');
   });
 });
